@@ -1,2 +1,8 @@
 __pycache__/
 server.log
+
+# Local editor config (added by ccusage ticker setup)
+.vscode/
+
+# Python venv local
+.venv/

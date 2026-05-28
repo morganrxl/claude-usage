@@ -4,12 +4,249 @@ dashboard.py - Local web dashboard served on localhost:8080.
 
 import json
 import os
+import re
 import sqlite3
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from datetime import datetime
 
 DB_PATH = Path.home() / ".claude" / "usage.db"
+PROJECTS_DIR = Path.home() / ".claude" / "projects"
+PROJECT_NAMES_FILE = Path.home() / ".claude" / "project-names.json"
+
+# Cache des noms extraits : session_id -> (mtime, (name, source))
+_SESSION_NAME_CACHE = {}
+
+
+def load_project_names_map():
+    if not PROJECT_NAMES_FILE.exists():
+        return {}
+    try:
+        with open(PROJECT_NAMES_FILE, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def apply_project_alias(raw):
+    if not raw:
+        return raw
+    mapping = load_project_names_map()
+    if raw in mapping:
+        return mapping[raw]
+    # match préfixe le plus long (key = "a/b/c" → "a/b/c/sub" devient "alias/sub")
+    for key in sorted(mapping.keys(), key=len, reverse=True):
+        if raw.startswith(key + "/"):
+            return mapping[key] + raw[len(key):]
+    return raw
+
+
+# Stopwords FR/EN : verbes d'instruction, pronoms, articles, prépositions
+_STOPWORDS = {
+    # Verbes d'instruction FR
+    "modifie", "modifier", "change", "changer", "fais", "fait", "faire", "essaie",
+    "essaye", "essayer", "peux", "peux-tu", "pouvez", "voudrais", "veux", "vois",
+    "regarde", "dis", "dis-moi", "explique", "expliquer", "ajoute", "ajouter",
+    "crée", "creer", "créer", "écris", "ecrire", "écrire", "corrige", "corriger",
+    "refactor", "refactore", "refais", "refaire", "lance", "lancer", "démarre",
+    "demarre", "démarrer", "configure", "configurer", "remplace", "remplacer",
+    "supprime", "supprimer", "ferme", "fermer", "ouvre", "ouvrir", "rends",
+    "rendre", "permets", "permet", "passe", "passer", "garde", "garder",
+    "active", "activer", "désactive", "desactive", "vérifie", "verifie",
+    "vérifier", "teste", "tester", "implémente", "implemente", "implémenter",
+    "lis", "lire", "lit", "lisez", "modifies", "ajoutes", "configures",
+    "démarres", "demarres", "regardes", "expliques", "écris", "écrits",
+    "essayes", "fais-le", "fais-en", "rends-toi", "exécute", "execute",
+    "exécuter", "executer", "lance-toi", "récupère", "recupere", "récupérer",
+    "sans", "sauf", "selon", "via",
+    # Pseudo-verbes interrogatifs FR
+    "es-tu", "est-il", "est-elle", "es-ce", "est-ce", "êtes-vous", "etes-vous",
+    "es-ce-que", "est-ce-que", "qu-est-ce", "puis-je", "peux-t-on",
+    # Pronoms / articles / déterminants FR
+    "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "elles",
+    "mes", "mon", "ma", "ton", "ta", "tes", "son", "sa", "ses", "notre",
+    "votre", "leur", "leurs", "moi", "toi", "lui", "soi", "nôtre", "vôtre",
+    "le", "la", "les", "un", "une", "des", "du", "de", "d", "l", "au", "aux",
+    "ce", "cette", "ces", "ça", "cela", "ceci", "celui", "celle",
+    # Auxiliaires / être-avoir
+    "est", "sont", "ai", "as", "a", "avons", "avez", "ont", "été", "etre",
+    "être", "avoir", "vais", "va", "vas", "allons", "allez", "vont", "suis",
+    # Prépositions / conjonctions FR
+    "pour", "par", "à", "a", "en", "dans", "avec", "sans", "sur", "sous",
+    "vers", "chez", "après", "apres", "avant", "pendant", "depuis", "jusqu",
+    "dès", "donc", "mais", "ou", "et", "ni", "or", "car", "si", "comme",
+    "alors", "puis", "ensuite", "ainsi", "aussi", "très", "tres", "plus",
+    "moins", "trop", "peu", "beaucoup", "déjà", "deja", "que", "qui", "quoi",
+    "dont", "où", "ou", "quand", "comment", "pourquoi", "même", "meme",
+    "n", "ne", "pas", "non", "oui", "y", "tout", "tous", "toute", "toutes",
+    "etc", "soit", "sois", "ait", "aie",
+    # Stopwords EN
+    "the", "a", "an", "and", "or", "but", "of", "in", "on", "at", "to",
+    "from", "by", "with", "for", "is", "are", "was", "were", "be", "been",
+    "can", "could", "should", "would", "will", "shall", "do", "does", "did",
+    "have", "has", "had", "my", "your", "his", "her", "its", "our", "their",
+    "this", "that", "these", "those", "i", "you", "he", "she", "it", "we",
+    "they", "me", "us", "them",
+    # Vides courants
+    "ok", "okay", "yes", "no", "oui", "non", "bien", "bon", "bonjour", "salut",
+    "merci", "stp", "svp", "please",
+}
+
+# Mots génériques peu informatifs (à éviter sauf si rien d'autre).
+# Note : "code" exclu volontairement (VS Code, code source, etc. sont des contextes utiles).
+_FILLERS = {
+    "dossier", "fichier", "projet", "session", "ligne", "lignes",
+    "version", "mode", "système", "systeme", "application", "process",
+    "thing", "stuff", "truc", "chose", "trucs", "choses",
+    "quelque", "quelques", "plusieurs",
+    "ici", "ceci", "cela", "celui", "celle",
+}
+
+
+def _extract_keywords(text, max_words):
+    raw_tokens = re.findall(r"[A-Za-zÀ-ÿ0-9](?:[A-Za-zÀ-ÿ0-9_\-\.]*[A-Za-zÀ-ÿ0-9])?", text)
+    keywords = []
+    seen_lower = set()
+    fillers_seen = []
+    for tok in raw_tokens:
+        tok_l = tok.lower()
+        if len(tok_l) < 2:
+            continue
+        if tok_l in _STOPWORDS:
+            continue
+        if tok_l in seen_lower:
+            continue
+        if any(tok_l in s or s in tok_l for s in seen_lower):
+            continue
+        if tok_l in _FILLERS:
+            fillers_seen.append(tok)
+            continue
+        seen_lower.add(tok_l)
+        keywords.append(tok)
+        if len(keywords) >= max_words:
+            break
+    # Combler avec fillers si très peu de keywords trouvés
+    if len(keywords) < 2:
+        for f in fillers_seen:
+            if f.lower() in seen_lower:
+                continue
+            seen_lower.add(f.lower())
+            keywords.append(f)
+            if len(keywords) >= max_words:
+                break
+    return keywords
+
+
+def _smart_summarize(text, max_words=4):
+    """Résumé intelligent : filtre stopwords, déduplique, garde mots saillants."""
+    text = text.strip()
+    if not text:
+        return None
+    # Titre markdown explicite, on prend la partie après #
+    m = re.match(r"^\s*#{1,3}\s+([^\n]+)", text)
+    if m:
+        candidate = m.group(1).strip().rstrip("# ").strip()
+    else:
+        # 1re ligne logique
+        candidate = text.split("\n", 1)[0].strip()
+        # Couper sur ponctuation finale forte
+        m2 = re.match(r"^(.+?[\.\?\!:])(?:\s|$)", candidate)
+        if m2 and len(m2.group(1)) > 10:
+            candidate = m2.group(1).rstrip(".?!:")
+    if not candidate:
+        return None
+    keywords = _extract_keywords(candidate, max_words)
+    # Si le résultat est trop pauvre, refaire sur le texte complet sans coupe
+    if len(keywords) < 2 and candidate != text:
+        keywords = _extract_keywords(text.replace("\n", " "), max_words)
+    if not keywords:
+        return None
+    return " ".join(keywords[:max_words])
+
+
+def _summarize_prompt(text):
+    """Façade conservée pour la chaîne d'extraction. Délègue à _smart_summarize."""
+    return _smart_summarize(text, max_words=4)
+
+
+def _find_session_jsonl(session_id):
+    if not PROJECTS_DIR.exists():
+        return None
+    for sub in PROJECTS_DIR.iterdir():
+        if not sub.is_dir():
+            continue
+        candidate = sub / f"{session_id}.jsonl"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _extract_text_from_message_content(content):
+    """Renvoie le texte du 1er bloc 'text' utile, en ignorant les balises système/IDE
+    et les tool_results. Supporte les deux formats Claude Code : string ou list."""
+    if isinstance(content, str):
+        stripped = content.strip()
+        if stripped and not stripped.startswith("<"):
+            return stripped
+        return None
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") != "text":
+                continue
+            text = block.get("text") or ""
+            stripped = text.strip()
+            if stripped and not stripped.startswith("<"):
+                return stripped
+    return None
+
+
+def _read_first_user_marker(jsonl_path):
+    """Retourne (name, source) où source ∈ {'manual', 'auto', None}.
+    'manual' = nom explicite avant ' // ' dans le 1er prompt humain.
+    'auto'   = sujet déduit du 1er prompt humain par heuristique."""
+    try:
+        with open(jsonl_path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if e.get("type") != "user":
+                    continue
+                msg = e.get("message") or {}
+                text = _extract_text_from_message_content(msg.get("content"))
+                if not text:
+                    continue
+                if " // " in text:
+                    name = text.split(" // ", 1)[0].strip()
+                    if name:
+                        return (name[:80], "manual")
+                summary = _summarize_prompt(text)
+                if summary:
+                    return (summary, "auto")
+                return (None, None)
+    except OSError:
+        return (None, None)
+    return (None, None)
+
+
+def extract_session_name(session_id):
+    """Retourne (name, source)."""
+    p = _find_session_jsonl(session_id)
+    if not p:
+        return (None, None)
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return (None, None)
+    cached = _SESSION_NAME_CACHE.get(session_id)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    result = _read_first_user_marker(p)
+    _SESSION_NAME_CACHE[session_id] = (mtime, result)
+    return result
 
 
 def get_dashboard_data(db_path=DB_PATH):
@@ -95,9 +332,12 @@ def get_dashboard_data(db_path=DB_PATH):
             duration_min = round((t2 - t1).total_seconds() / 60, 1)
         except Exception:
             duration_min = 0
+        name, name_source = extract_session_name(r["session_id"])
         sessions_all.append({
             "session_id":    r["session_id"][:8],
-            "project":       r["project_name"] or "unknown",
+            "name":          name,
+            "name_source":   name_source,
+            "project":       apply_project_alias(r["project_name"] or "unknown"),
             "branch":        r["git_branch"] or "",
             "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
             "last_date":     (r["last_timestamp"] or "")[:10],
@@ -222,26 +462,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>Claude Code Usage Dashboard</h1>
-  <div class="meta" id="meta">Loading...</div>
-  <button id="rescan-btn" onclick="triggerRescan()" title="Rebuild the database from scratch by re-scanning all JSONL files. Use if data looks stale or costs seem wrong.">&#x21bb; Rescan</button>
+  <h1>Tableau de bord Claude Code</h1>
+  <div class="meta" id="meta">Chargement…</div>
+  <button id="rescan-btn" onclick="triggerRescan()" title="Reconstruit la base en re-scannant tous les fichiers JSONL. Utile si les données semblent obsolètes ou si les coûts paraissent faux.">&#x21bb; Rescanner</button>
 </header>
 
 <div id="filter-bar">
-  <div class="filter-label">Models</div>
+  <div class="filter-label">Modèles</div>
   <div id="model-checkboxes"></div>
-  <button class="filter-btn" onclick="selectAllModels()">All</button>
-  <button class="filter-btn" onclick="clearAllModels()">None</button>
+  <button class="filter-btn" onclick="selectAllModels()">Tous</button>
+  <button class="filter-btn" onclick="clearAllModels()">Aucun</button>
   <div class="filter-sep"></div>
-  <div class="filter-label">Range</div>
+  <div class="filter-label">Période</div>
   <div class="range-group">
-    <button class="range-btn" data-range="week" onclick="setRange('week')">This Week</button>
-    <button class="range-btn" data-range="month" onclick="setRange('month')">This Month</button>
-    <button class="range-btn" data-range="prev-month" onclick="setRange('prev-month')">Prev Month</button>
-    <button class="range-btn" data-range="7d"  onclick="setRange('7d')">7d</button>
-    <button class="range-btn" data-range="30d" onclick="setRange('30d')">30d</button>
-    <button class="range-btn" data-range="90d" onclick="setRange('90d')">90d</button>
-    <button class="range-btn" data-range="all" onclick="setRange('all')">All</button>
+    <button class="range-btn" data-range="today" onclick="setRange('today')">Aujourd'hui</button>
+    <button class="range-btn" data-range="week" onclick="setRange('week')">Cette semaine</button>
+    <button class="range-btn" data-range="month" onclick="setRange('month')">Ce mois</button>
+    <button class="range-btn" data-range="prev-month" onclick="setRange('prev-month')">Mois préc.</button>
+    <button class="range-btn" data-range="7d"  onclick="setRange('7d')">7j</button>
+    <button class="range-btn" data-range="30d" onclick="setRange('30d')">30j</button>
+    <button class="range-btn" data-range="90d" onclick="setRange('90d')">90j</button>
+    <button class="range-btn" data-range="all" onclick="setRange('all')">Tout</button>
   </div>
 </div>
 
@@ -249,14 +490,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
     <div class="chart-card wide">
-      <h2 id="daily-chart-title">Daily Token Usage</h2>
+      <h2 id="daily-chart-title">Tokens par jour</h2>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
     <div class="chart-card wide">
       <div class="chart-header">
-        <h2 id="hourly-chart-title">Average Hourly Distribution</h2>
+        <h2 id="hourly-chart-title">Distribution horaire moyenne</h2>
         <div class="chart-header-right">
-          <span class="peak-legend" title="Mon–Fri 05:00–11:00 PT — Anthropic peak-hour throttling window"><span class="peak-swatch"></span>Peak hours (PT)</span>
+          <span class="peak-legend" title="Lun-Ven 05:00-11:00 PT, fenêtre de bridage Anthropic aux heures de pointe"><span class="peak-swatch"></span>Heures de pointe (PT)</span>
           <span class="chart-day-count" id="hourly-day-count"></span>
           <div class="tz-group">
             <button class="tz-btn" data-tz="local" onclick="setHourlyTZ('local')">Local</button>
@@ -267,71 +508,71 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
     </div>
     <div class="chart-card">
-      <h2>By Model</h2>
+      <h2>Par modèle</h2>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
     <div class="chart-card">
-      <h2>Top Projects by Tokens</h2>
+      <h2>Top projets par tokens</h2>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
   </div>
   <div class="table-card">
-    <div class="section-title">Cost by Model</div>
+    <div class="section-title">Coût par modèle</div>
     <table>
       <thead><tr>
-        <th>Model</th>
-        <th class="sortable" onclick="setModelSort('turns')">Turns <span class="sort-icon" id="msort-turns"></span></th>
-        <th class="sortable" onclick="setModelSort('input')">Input <span class="sort-icon" id="msort-input"></span></th>
-        <th class="sortable" onclick="setModelSort('output')">Output <span class="sort-icon" id="msort-output"></span></th>
-        <th class="sortable" onclick="setModelSort('cache_read')">Cache Read <span class="sort-icon" id="msort-cache_read"></span></th>
-        <th class="sortable" onclick="setModelSort('cache_creation')">Cache Creation <span class="sort-icon" id="msort-cache_creation"></span></th>
-        <th class="sortable" onclick="setModelSort('cost')">Est. Cost <span class="sort-icon" id="msort-cost"></span></th>
+        <th>Modèle</th>
+        <th class="sortable" onclick="setModelSort('turns')">Tours <span class="sort-icon" id="msort-turns"></span></th>
+        <th class="sortable" onclick="setModelSort('input')">Entrée <span class="sort-icon" id="msort-input"></span></th>
+        <th class="sortable" onclick="setModelSort('output')">Sortie <span class="sort-icon" id="msort-output"></span></th>
+        <th class="sortable" onclick="setModelSort('cache_read')">Lecture cache <span class="sort-icon" id="msort-cache_read"></span></th>
+        <th class="sortable" onclick="setModelSort('cache_creation')">Création cache <span class="sort-icon" id="msort-cache_creation"></span></th>
+        <th class="sortable" onclick="setModelSort('cost')">Coût est. <span class="sort-icon" id="msort-cost"></span></th>
       </tr></thead>
       <tbody id="model-cost-body"></tbody>
     </table>
   </div>
   <div class="table-card">
-    <div class="section-header"><div class="section-title">Recent Sessions</div><button class="export-btn" onclick="exportSessionsCSV()" title="Export all filtered sessions to CSV">&#x2913; CSV</button></div>
+    <div class="section-header"><div class="section-title">Sessions récentes</div><button class="export-btn" onclick="exportSessionsCSV()" title="Exporter toutes les sessions filtrées en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
         <th>Session</th>
-        <th>Project</th>
-        <th class="sortable" onclick="setSessionSort('last')">Last Active <span class="sort-icon" id="sort-icon-last"></span></th>
-        <th class="sortable" onclick="setSessionSort('duration_min')">Duration <span class="sort-icon" id="sort-icon-duration_min"></span></th>
-        <th>Model</th>
-        <th class="sortable" onclick="setSessionSort('turns')">Turns <span class="sort-icon" id="sort-icon-turns"></span></th>
-        <th class="sortable" onclick="setSessionSort('input')">Input <span class="sort-icon" id="sort-icon-input"></span></th>
-        <th class="sortable" onclick="setSessionSort('output')">Output <span class="sort-icon" id="sort-icon-output"></span></th>
-        <th class="sortable" onclick="setSessionSort('cost')">Est. Cost <span class="sort-icon" id="sort-icon-cost"></span></th>
+        <th>Projet</th>
+        <th class="sortable" onclick="setSessionSort('last')">Dernière activité <span class="sort-icon" id="sort-icon-last"></span></th>
+        <th class="sortable" onclick="setSessionSort('duration_min')">Durée <span class="sort-icon" id="sort-icon-duration_min"></span></th>
+        <th>Modèle</th>
+        <th class="sortable" onclick="setSessionSort('turns')">Tours <span class="sort-icon" id="sort-icon-turns"></span></th>
+        <th class="sortable" onclick="setSessionSort('input')">Entrée <span class="sort-icon" id="sort-icon-input"></span></th>
+        <th class="sortable" onclick="setSessionSort('output')">Sortie <span class="sort-icon" id="sort-icon-output"></span></th>
+        <th class="sortable" onclick="setSessionSort('cost')">Coût est. <span class="sort-icon" id="sort-icon-cost"></span></th>
       </tr></thead>
       <tbody id="sessions-body"></tbody>
     </table>
   </div>
   <div class="table-card">
-    <div class="section-header"><div class="section-title">Cost by Project</div><button class="export-btn" onclick="exportProjectsCSV()" title="Export all projects to CSV">&#x2913; CSV</button></div>
+    <div class="section-header"><div class="section-title">Coût par projet</div><button class="export-btn" onclick="exportProjectsCSV()" title="Exporter tous les projets en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
-        <th>Project</th>
+        <th>Projet</th>
         <th class="sortable" onclick="setProjectSort('sessions')">Sessions <span class="sort-icon" id="psort-sessions"></span></th>
-        <th class="sortable" onclick="setProjectSort('turns')">Turns <span class="sort-icon" id="psort-turns"></span></th>
-        <th class="sortable" onclick="setProjectSort('input')">Input <span class="sort-icon" id="psort-input"></span></th>
-        <th class="sortable" onclick="setProjectSort('output')">Output <span class="sort-icon" id="psort-output"></span></th>
-        <th class="sortable" onclick="setProjectSort('cost')">Est. Cost <span class="sort-icon" id="psort-cost"></span></th>
+        <th class="sortable" onclick="setProjectSort('turns')">Tours <span class="sort-icon" id="psort-turns"></span></th>
+        <th class="sortable" onclick="setProjectSort('input')">Entrée <span class="sort-icon" id="psort-input"></span></th>
+        <th class="sortable" onclick="setProjectSort('output')">Sortie <span class="sort-icon" id="psort-output"></span></th>
+        <th class="sortable" onclick="setProjectSort('cost')">Coût est. <span class="sort-icon" id="psort-cost"></span></th>
       </tr></thead>
       <tbody id="project-cost-body"></tbody>
     </table>
   </div>
   <div class="table-card">
-    <div class="section-header"><div class="section-title">Cost by Project &amp; Branch</div><button class="export-btn" onclick="exportProjectBranchCSV()" title="Export project+branch breakdown to CSV">&#x2913; CSV</button></div>
+    <div class="section-header"><div class="section-title">Coût par projet et branche</div><button class="export-btn" onclick="exportProjectBranchCSV()" title="Exporter la répartition projet+branche en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
-        <th>Project</th>
-        <th>Branch</th>
+        <th>Projet</th>
+        <th>Branche</th>
         <th class="sortable" onclick="setProjectBranchSort('sessions')">Sessions <span class="sort-icon" id="pbsort-sessions"></span></th>
-        <th class="sortable" onclick="setProjectBranchSort('turns')">Turns <span class="sort-icon" id="pbsort-turns"></span></th>
-        <th class="sortable" onclick="setProjectBranchSort('input')">Input <span class="sort-icon" id="pbsort-input"></span></th>
-        <th class="sortable" onclick="setProjectBranchSort('output')">Output <span class="sort-icon" id="pbsort-output"></span></th>
-        <th class="sortable" onclick="setProjectBranchSort('cost')">Est. Cost <span class="sort-icon" id="pbsort-cost"></span></th>
+        <th class="sortable" onclick="setProjectBranchSort('turns')">Tours <span class="sort-icon" id="pbsort-turns"></span></th>
+        <th class="sortable" onclick="setProjectBranchSort('input')">Entrée <span class="sort-icon" id="pbsort-input"></span></th>
+        <th class="sortable" onclick="setProjectBranchSort('output')">Sortie <span class="sort-icon" id="pbsort-output"></span></th>
+        <th class="sortable" onclick="setProjectBranchSort('cost')">Coût est. <span class="sort-icon" id="pbsort-cost"></span></th>
       </tr></thead>
       <tbody id="project-branch-cost-body"></tbody>
     </table>
@@ -340,13 +581,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of April 2026. Only models containing <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p>Estimations de coût basées sur la tarification API Anthropic (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>), à jour avril 2026. Seuls les modèles dont le nom contient <em>opus</em>, <em>sonnet</em> ou <em>haiku</em> sont inclus dans le calcul des coûts. Les coûts réels pour les abonnés Max/Pro diffèrent de la tarification API.</p>
     <p>
-      GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
+      GitHub : <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
-      Created by: <a href="https://www.productcompass.pm" target="_blank">The Product Compass Newsletter</a>
+      Créé par : <a href="https://www.productcompass.pm" target="_blank">The Product Compass Newsletter</a>
       &nbsp;&middot;&nbsp;
-      License: MIT
+      Licence : MIT
     </p>
   </div>
 </footer>
@@ -481,8 +722,8 @@ const TOKEN_COLORS = {
 const MODEL_COLORS = ['#d97757','#4f8ef7','#4ade80','#a78bfa','#fbbf24','#f472b6','#34d399','#60a5fa'];
 
 // ── Time range ─────────────────────────────────────────────────────────────
-const RANGE_LABELS = { 'week': 'This Week', 'month': 'This Month', 'prev-month': 'Previous Month', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'all': 'All Time' };
-const RANGE_TICKS  = { 'week': 7, 'month': 15, 'prev-month': 15, '7d': 7, '30d': 15, '90d': 13, 'all': 12 };
+const RANGE_LABELS = { 'today': "Aujourd'hui", 'week': 'Cette semaine', 'month': 'Ce mois', 'prev-month': 'Mois précédent', '7d': '7 derniers jours', '30d': '30 derniers jours', '90d': '90 derniers jours', 'all': 'Tout l’historique' };
+const RANGE_TICKS  = { 'today': 1, 'week': 7, 'month': 15, 'prev-month': 15, '7d': 7, '30d': 15, '90d': 13, 'all': 12 };
 const VALID_RANGES = Object.keys(RANGE_LABELS);
 
 function rangeIncludesToday(range) {
@@ -498,6 +739,10 @@ function getRangeBounds(range) {
   if (range === 'all') return { start: null, end: null };
   const today = new Date();
   const iso = d => d.toISOString().slice(0, 10);
+  if (range === 'today') {
+    const t = iso(today);
+    return { start: t, end: t };
+  }
   if (range === 'week') {
     const day = today.getDay();
     const diffToMon = day === 0 ? 6 : day - 1;
@@ -742,13 +987,13 @@ function applyFilter() {
 
   // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!cutoff || r.day >= cutoff)
+    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Update daily chart title
-  document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + RANGE_LABELS[selectedRange];
-  document.getElementById('hourly-chart-title').textContent = 'Average Hourly Distribution \u2014 ' + RANGE_LABELS[selectedRange];
+  document.getElementById('daily-chart-title').textContent = 'Tokens par jour \u00b7 ' + RANGE_LABELS[selectedRange];
+  document.getElementById('hourly-chart-title').textContent = 'Distribution horaire moyenne \u00b7 ' + RANGE_LABELS[selectedRange];
 
   renderStats(totals);
   renderDailyChart(daily);
@@ -768,13 +1013,13 @@ function applyFilter() {
 function renderStats(t) {
   const rangeLabel = RANGE_LABELS[selectedRange].toLowerCase();
   const stats = [
-    { label: 'Sessions',       value: t.sessions.toLocaleString(), sub: rangeLabel },
-    { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
-    { label: 'Input Tokens',   value: fmt(t.input),                sub: rangeLabel },
-    { label: 'Output Tokens',  value: fmt(t.output),               sub: rangeLabel },
-    { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
-    { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
-    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, Apr 2026', color: '#4ade80' },
+    { label: 'Sessions',         value: t.sessions.toLocaleString(), sub: rangeLabel },
+    { label: 'Tours',            value: fmt(t.turns),                sub: rangeLabel },
+    { label: 'Tokens d’entrée',  value: fmt(t.input),                sub: rangeLabel },
+    { label: 'Tokens de sortie', value: fmt(t.output),               sub: rangeLabel },
+    { label: 'Lecture cache',    value: fmt(t.cache_read),           sub: 'depuis le cache prompt' },
+    { label: 'Création cache',   value: fmt(t.cache_creation),       sub: 'écritures vers le cache prompt' },
+    { label: 'Coût estimé',      value: fmtCostBig(t.cost),          sub: 'Tarification API, avr. 2026', color: '#4ade80' },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -814,8 +1059,8 @@ function aggregateHourly(rows, tzMode) {
 function renderHourlyChart(agg) {
   const dayCountEl = document.getElementById('hourly-day-count');
   dayCountEl.textContent = agg.dayCount
-    ? agg.dayCount + ' day' + (agg.dayCount === 1 ? '' : 's') + ' averaged · ' + tzDisplayName(hourlyTZ)
-    : 'No data · ' + tzDisplayName(hourlyTZ);
+    ? agg.dayCount + ' jour' + (agg.dayCount === 1 ? '' : 's') + ' moyenné' + (agg.dayCount === 1 ? '' : 's') + ' · ' + tzDisplayName(hourlyTZ)
+    : 'Aucune donnée · ' + tzDisplayName(hourlyTZ);
 
   const ctx = document.getElementById('chart-hourly').getContext('2d');
   if (charts.hourly) charts.hourly.destroy();
@@ -831,7 +1076,7 @@ function renderHourlyChart(agg) {
       datasets: [
         {
           type: 'bar',
-          label: 'Avg turns / hour',
+          label: 'Tours moyens / h',
           data: turns,
           backgroundColor: barColors,
           yAxisID: 'y',
@@ -839,7 +1084,7 @@ function renderHourlyChart(agg) {
         },
         {
           type: 'line',
-          label: 'Avg output tokens / hour',
+          label: 'Tokens sortie moyens / h',
           data: output,
           borderColor: TOKEN_COLORS.output,
           backgroundColor: 'rgba(167,139,250,0.15)',
@@ -863,21 +1108,21 @@ function renderHourlyChart(agg) {
               const idx = items[0].dataIndex;
               const h = agg.hours[idx];
               const base = formatHourLabel(h.hour) + ' ' + tzDisplayName(hourlyTZ);
-              return h.peak ? base + ' · Peak — Anthropic US hours' : base;
+              return h.peak ? base + ' · Pointe, heures US Anthropic' : base;
             },
             label: (item) => {
-              if (item.dataset.label && item.dataset.label.indexOf('turns') !== -1) {
-                return ' Avg turns: ' + item.parsed.y.toFixed(2);
+              if (item.dataset.label && item.dataset.label.indexOf('Tours') !== -1) {
+                return ' Tours moy. : ' + item.parsed.y.toFixed(2);
               }
-              return ' Avg output: ' + fmt(item.parsed.y);
+              return ' Sortie moy. : ' + fmt(item.parsed.y);
             },
           }
         },
       },
       scales: {
         x: { ticks: { color: '#8892a4', maxRotation: 0, autoSkip: false, font: { size: 10 } }, grid: { color: '#2a2d3a' } },
-        y:  { position: 'left',  beginAtZero: true, ticks: { color: '#8892a4', callback: v => v.toFixed(1) },     grid: { color: '#2a2d3a' }, title: { display: true, text: 'Avg turns / hour',         color: '#8892a4', font: { size: 11 } } },
-        y1: { position: 'right', beginAtZero: true, ticks: { color: '#8892a4', callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Avg output tokens / hour', color: '#8892a4', font: { size: 11 } } },
+        y:  { position: 'left',  beginAtZero: true, ticks: { color: '#8892a4', callback: v => v.toFixed(1) },     grid: { color: '#2a2d3a' }, title: { display: true, text: 'Tours moyens / h',         color: '#8892a4', font: { size: 11 } } },
+        y1: { position: 'right', beginAtZero: true, ticks: { color: '#8892a4', callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Tokens sortie moyens / h', color: '#8892a4', font: { size: 11 } } },
       }
     }
   });
@@ -891,10 +1136,10 @@ function renderDailyChart(daily) {
     data: {
       labels: daily.map(d => d.day),
       datasets: [
-        { label: 'Input',          data: daily.map(d => d.input),          backgroundColor: TOKEN_COLORS.input,          stack: 'io',    yAxisID: 'y1' },
-        { label: 'Output',         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         stack: 'io',    yAxisID: 'y1' },
-        { label: 'Cache Read',     data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     stack: 'cache', yAxisID: 'y' },
-        { label: 'Cache Creation', data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, stack: 'cache', yAxisID: 'y' },
+        { label: 'Entrée',         data: daily.map(d => d.input),          backgroundColor: TOKEN_COLORS.input,          stack: 'io',    yAxisID: 'y1' },
+        { label: 'Sortie',         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         stack: 'io',    yAxisID: 'y1' },
+        { label: 'Lecture cache',  data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     stack: 'cache', yAxisID: 'y' },
+        { label: 'Création cache', data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, stack: 'cache', yAxisID: 'y' },
       ]
     },
     options: {
@@ -939,8 +1184,8 @@ function renderProjectChart(byProject) {
     data: {
       labels: top.map(p => p.project.length > 22 ? '\u2026' + p.project.slice(-20) : p.project),
       datasets: [
-        { label: 'Input',  data: top.map(p => p.input),  backgroundColor: TOKEN_COLORS.input },
-        { label: 'Output', data: top.map(p => p.output), backgroundColor: TOKEN_COLORS.output },
+        { label: 'Entrée', data: top.map(p => p.input),  backgroundColor: TOKEN_COLORS.input },
+        { label: 'Sortie', data: top.map(p => p.output), backgroundColor: TOKEN_COLORS.output },
       ]
     },
     options: {
@@ -960,8 +1205,17 @@ function renderSessionsTable(sessions) {
     const costCell = isBillable(s.model)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
+    let nameLine;
+    if (s.name && s.name_source === 'manual') {
+      nameLine = `<div style="font-weight:600">${esc(s.name)}</div>`;
+    } else if (s.name) {
+      nameLine = `<div style="font-weight:500;color:#8892a4" title="Sujet déduit auto (pas de // dans le 1er prompt)">${esc(s.name)} <span style="font-size:9px;opacity:0.6">auto</span></div>`;
+    } else {
+      nameLine = `<div class="muted" style="font-style:italic">sans nom</div>`;
+    }
+    const sessionCell = `<td>${nameLine}<div class="muted" style="font-family:monospace;font-size:10px">${esc(s.session_id)}&hellip;</div></td>`;
     return `<tr>
-      <td class="muted" style="font-family:monospace">${esc(s.session_id)}&hellip;</td>
+      ${sessionCell}
       <td>${esc(s.project)}</td>
       <td class="muted">${esc(s.last)}</td>
       <td class="muted">${esc(s.duration_min)}m</td>
@@ -1141,7 +1395,7 @@ function downloadCSV(reportType, header, rows) {
 }
 
 function exportSessionsCSV() {
-  const header = ['Session', 'Project', 'Last Active', 'Duration (min)', 'Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Session', 'Projet', 'Dernière activité', 'Durée (min)', 'Modèle', 'Tours', 'Entrée', 'Sortie', 'Lecture cache', 'Création cache', 'Coût est.'];
   const rows = lastFilteredSessions.map(s => {
     const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
     return [s.session_id, s.project, s.last, s.duration_min, s.model, s.turns, s.input, s.output, s.cache_read, s.cache_creation, cost.toFixed(4)];
@@ -1150,7 +1404,7 @@ function exportSessionsCSV() {
 }
 
 function exportProjectsCSV() {
-  const header = ['Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Projet', 'Sessions', 'Tours', 'Entrée', 'Sortie', 'Lecture cache', 'Création cache', 'Coût est.'];
   const rows = lastByProject.map(p => {
     return [p.project, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4)];
   });
@@ -1158,7 +1412,7 @@ function exportProjectsCSV() {
 }
 
 function exportProjectBranchCSV() {
-  const header = ['Project', 'Branch', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Projet', 'Branche', 'Sessions', 'Tours', 'Entrée', 'Sortie', 'Lecture cache', 'Création cache', 'Coût est.'];
   const rows = lastByProjectBranch.map(pb => {
     return [pb.project, pb.branch, pb.sessions, pb.turns, pb.input, pb.output, pb.cache_read, pb.cache_creation, pb.cost.toFixed(4)];
   });
@@ -1169,17 +1423,17 @@ function exportProjectBranchCSV() {
 async function triggerRescan() {
   const btn = document.getElementById('rescan-btn');
   btn.disabled = true;
-  btn.textContent = '\u21bb Scanning...';
+  btn.textContent = '\u21bb Analyse en cours\u2026';
   try {
     const resp = await fetch('/api/rescan', { method: 'POST' });
     const d = await resp.json();
-    btn.textContent = '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
+    btn.textContent = '\u21bb Rescan (' + d.new + ' nouv., ' + d.updated + ' maj)';
     await loadData();
   } catch(e) {
-    btn.textContent = '\u21bb Rescan (error)';
+    btn.textContent = '\u21bb Rescan (erreur)';
     console.error(e);
   }
-  setTimeout(() => { btn.textContent = '\u21bb Rescan'; btn.disabled = false; }, 3000);
+  setTimeout(() => { btn.textContent = '\u21bb Rescanner'; btn.disabled = false; }, 3000);
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
@@ -1191,8 +1445,8 @@ async function loadData() {
       document.body.innerHTML = '<div style="padding:40px;color:#f87171">' + esc(d.error) + '</div>';
       return;
     }
-    const refreshNote = rangeIncludesToday(selectedRange) ? ' \u00b7 Auto-refresh in 30s' : '';
-    document.getElementById('meta').textContent = 'Updated: ' + d.generated_at + refreshNote;
+    const refreshNote = rangeIncludesToday(selectedRange) ? ' \u00b7 Actualisation auto dans 30 s' : '';
+    document.getElementById('meta').textContent = 'Mis \u00e0 jour : ' + d.generated_at + refreshNote;
 
     const isFirstLoad = rawData === null;
     rawData = d;
