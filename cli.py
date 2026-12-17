@@ -375,8 +375,9 @@ def cmd_dashboard(projects_dir=None, host=None, port=None):
         time.sleep(1.0)
         webbrowser.open(f"http://{host}:{port}")
 
-    t = threading.Thread(target=open_browser, daemon=True)
-    t.start()
+    if not os.environ.get("NO_BROWSER"):
+        t = threading.Thread(target=open_browser, daemon=True)
+        t.start()
     serve(host=host, port=port)
 
 

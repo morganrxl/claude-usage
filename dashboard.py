@@ -265,24 +265,27 @@ def get_dashboard_data(db_path=DB_PATH):
     """).fetchall()
     all_models = [r["model"] for r in model_rows]
 
-    # ── Daily per-model, ALL history (client filters by range) ────────────────
+    # ── Daily per-model-per-project, ALL history (client filters by range) ────
     daily_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as input,
-            SUM(output_tokens)         as output,
-            SUM(cache_read_tokens)     as cache_read,
-            SUM(cache_creation_tokens) as cache_creation,
-            COUNT(*)                   as turns
-        FROM turns
-        GROUP BY day, model
-        ORDER BY day, model
+            substr(t.timestamp, 1, 10)        as day,
+            COALESCE(t.model, 'unknown')      as model,
+            COALESCE(s.project_name, 'unknown') as project,
+            SUM(t.input_tokens)               as input,
+            SUM(t.output_tokens)              as output,
+            SUM(t.cache_read_tokens)          as cache_read,
+            SUM(t.cache_creation_tokens)      as cache_creation,
+            COUNT(*)                          as turns
+        FROM turns t
+        LEFT JOIN sessions s ON s.session_id = t.session_id
+        GROUP BY day, t.model, s.project_name
+        ORDER BY day, t.model
     """).fetchall()
 
     daily_by_model = [{
         "day":            r["day"],
         "model":          r["model"],
+        "project":        apply_project_alias(r["project"]),
         "input":          r["input"] or 0,
         "output":         r["output"] or 0,
         "cache_read":     r["cache_read"] or 0,
@@ -290,28 +293,50 @@ def get_dashboard_data(db_path=DB_PATH):
         "turns":          r["turns"] or 0,
     } for r in daily_rows]
 
-    # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
+    # ── Hourly per-day per-model per-project (client filters by range + TZ + proj) ──
     # Timestamps are ISO8601 UTC (e.g. "2026-04-08T09:30:00Z"); chars 12-13 = hour.
     hourly_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)                  as day,
-            CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
-            COALESCE(model, 'unknown')                as model,
-            SUM(output_tokens)                        as output,
-            COUNT(*)                                  as turns
-        FROM turns
-        WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
-        GROUP BY day, hour, model
-        ORDER BY day, hour, model
+            substr(t.timestamp, 1, 10)                  as day,
+            CAST(substr(t.timestamp, 12, 2) AS INTEGER) as hour,
+            COALESCE(t.model, 'unknown')                as model,
+            COALESCE(s.project_name, 'unknown')         as project,
+            SUM(t.output_tokens)                        as output,
+            COUNT(*)                                    as turns
+        FROM turns t
+        LEFT JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.timestamp IS NOT NULL AND length(t.timestamp) >= 13
+        GROUP BY day, hour, t.model, s.project_name
+        ORDER BY day, hour, t.model
     """).fetchall()
 
     hourly_by_model = [{
         "day":    r["day"],
         "hour":   r["hour"] if r["hour"] is not None else 0,
         "model":  r["model"],
+        "project": apply_project_alias(r["project"]),
         "output": r["output"] or 0,
         "turns":  r["turns"] or 0,
     } for r in hourly_rows]
+
+    # ── All projects (for sidebar filter), classés par volume tokens ──────────
+    project_rows = conn.execute("""
+        SELECT COALESCE(project_name, 'unknown') as project,
+               SUM(total_input_tokens + total_output_tokens) as vol,
+               COUNT(*) as sessions
+        FROM sessions
+        GROUP BY project
+        ORDER BY vol DESC
+    """).fetchall()
+    # Apply alias and dedupe (since alias may collapse multiple raw names)
+    proj_agg = {}
+    for r in project_rows:
+        name = apply_project_alias(r["project"])
+        if name not in proj_agg:
+            proj_agg[name] = {"project": name, "sessions": 0, "vol": 0}
+        proj_agg[name]["sessions"] += r["sessions"] or 0
+        proj_agg[name]["vol"] += r["vol"] or 0
+    all_projects = sorted(proj_agg.values(), key=lambda p: p["vol"], reverse=True)
 
     # ── All sessions (client filters by range and model) ──────────────────────
     session_rows = conn.execute("""
@@ -354,6 +379,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     return {
         "all_models":      all_models,
+        "all_projects":    all_projects,
         "daily_by_model":  daily_by_model,
         "hourly_by_model": hourly_by_model,
         "sessions_all":    sessions_all,
@@ -366,56 +392,109 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Claude Code Usage Dashboard</title>
+<title>FEEL'S Claude Usage</title>
+<link rel="icon" type="image/png" href="/assets/claude-logo-favicon.png" />
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
+  /* Palette FEEL'S dark — alignée sur Feel's compta */
   :root {
-    --bg: #0f1117;
-    --card: #1a1d27;
-    --border: #2a2d3a;
-    --text: #e2e8f0;
-    --muted: #8892a4;
-    --accent: #d97757;
-    --blue: #4f8ef7;
-    --green: #4ade80;
+    --bg: #0a1626;            /* paper dark */
+    --card: #122238;          /* surface dark */
+    --card-hover: #1c2f4d;    /* navy dark */
+    --border: #1f3552;        /* rule dark */
+    --border-strong: #2c4666; /* rule-strong dark */
+    --text: #f1f5f9;          /* ink dark */
+    --muted: #94a3b8;
+    --accent: #4a9eff;        /* brand */
+    --accent-soft: #1a3656;   /* brand-soft dark */
+    --blue: #4a9eff;
+    --green: #34d399;         /* pos dark */
+    --red: #f87171;           /* neg dark */
+    --warn: #fbbf24;
+    --bg-gradient-a: rgba(74, 158, 255, 0.10);
+    --bg-gradient-b: rgba(74, 158, 255, 0.04);
+    color-scheme: dark;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 100% -10%, var(--bg-gradient-a), transparent 60%),
+      radial-gradient(900px 500px at -10% 110%, var(--bg-gradient-b), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: "Hanken Grotesk", "Inter", -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+  }
 
-  header { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; justify-content: space-between; }
-  header h1 { font-size: 18px; font-weight: 600; color: var(--accent); }
-  header .meta { color: var(--muted); font-size: 12px; }
-  #rescan-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; margin-top: 4px; }
-  #rescan-btn:hover { color: var(--text); border-color: var(--accent); }
-  #rescan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  /* Layout app : sidebar gauche + main droit */
+  .app { display: grid; grid-template-columns: 240px 1fr; min-height: 100vh; }
 
-  #filter-bar { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 24px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .filter-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; }
-  .filter-sep { width: 1px; height: 22px; background: var(--border); flex-shrink: 0; }
+  /* Sidebar (style Feel's compta) */
+  .sidebar { background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+  .sidebar-brand { padding: 20px 18px 18px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+  .sidebar-brand .brand-logo { height: 28px; width: auto; max-width: 100%; user-select: none; display: block; }
+  .sidebar-brand .brand-product { display: flex; align-items: center; gap: 8px; }
+  .sidebar-brand .brand-product-name { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.22em; color: var(--text); }
+  .sidebar-brand .brand-product-icon { width: 32px; height: 32px; margin-left: -4px; user-select: none; }
+  .sidebar-nav { padding: 14px 12px; flex: 1; display: flex; flex-direction: column; gap: 14px; min-height: 0; overflow: hidden; }
+  .sidebar-nav > div { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .nav-section-title-row { display: flex; align-items: center; justify-content: space-between; padding: 0 10px; margin-bottom: 6px; gap: 6px; }
+  .nav-section-title { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em; font-weight: 600; opacity: 0.85; }
+  .nav-search { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 11px; width: 110px; outline: none; font-family: inherit; transition: border-color 0.15s; }
+  .nav-search:focus { border-color: var(--accent); }
+  .nav-search::placeholder { color: var(--muted); }
+  #project-list { display: flex; flex-direction: column; gap: 1px; overflow-y: auto; flex: 1; padding-right: 2px; min-height: 0; }
+  .nav-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text); padding: 7px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; text-decoration: none; transition: background 0.12s, color 0.12s; cursor: pointer; }
+  .nav-link:hover { background: rgba(74,158,255,0.07); }
+  .nav-link.active { background: var(--accent); color: #0a1626; font-weight: 600; }
+  .nav-link.active:hover { background: var(--accent); }
+  .project-link.hidden { display: none; }
+  .project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .project-count { font-size: 10px; color: var(--muted); font-family: "JetBrains Mono", ui-monospace, monospace; flex-shrink: 0; opacity: 0.8; }
+  .nav-link.active .project-count { color: #0a1626; opacity: 0.7; }
+  .sidebar-footer { padding: 12px 18px 18px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .sidebar-footer .meta { color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .icon-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; font-family: inherit; display: inline-flex; align-items: center; justify-content: center; gap: 6px; transition: color 0.15s, border-color 0.15s, background 0.15s; }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); background: rgba(74,158,255,0.05); }
+  .icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  /* Main content */
+  .main { min-width: 0; display: flex; flex-direction: column; }
+
+  /* Filter pill bar (style Feel's compta — pilules + état actif brand) */
+  .filter-bar { display: flex; align-items: center; gap: 12px; padding: 18px 28px; border-bottom: 1px solid var(--border); background: var(--card); flex-wrap: wrap; position: sticky; top: 0; z-index: 20; backdrop-filter: blur(6px); }
+  .filter-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .filter-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); white-space: nowrap; }
+  .filter-sep { width: 1px; height: 24px; background: var(--border); flex-shrink: 0; margin: 0 2px; }
+  .pill { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 6px 14px; border-radius: 8px; font-size: 12px; font-weight: 500; cursor: pointer; transition: background 0.15s, color 0.15s, border-color 0.15s; font-family: inherit; white-space: nowrap; }
+  .pill:hover { background: rgba(74,158,255,0.08); border-color: var(--border-strong); }
+  .pill.active { background: var(--accent); color: #0a1626; border-color: var(--accent); font-weight: 600; }
+  .pill.active:hover { background: var(--accent); }
   #model-checkboxes { display: flex; flex-wrap: wrap; gap: 6px; }
-  .model-cb-label { display: flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 20px; border: 1px solid var(--border); cursor: pointer; font-size: 12px; color: var(--muted); transition: border-color 0.15s, color 0.15s, background 0.15s; user-select: none; }
-  .model-cb-label:hover { border-color: var(--accent); color: var(--text); }
-  .model-cb-label.checked { background: rgba(217,119,87,0.12); border-color: var(--accent); color: var(--text); }
+  .model-cb-label { display: flex; align-items: center; gap: 5px; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--border); cursor: pointer; font-size: 12px; color: var(--text); transition: border-color 0.15s, color 0.15s, background 0.15s; user-select: none; font-weight: 500; }
+  .model-cb-label:hover { background: rgba(74,158,255,0.08); border-color: var(--border-strong); }
+  .model-cb-label.checked { background: var(--accent); border-color: var(--accent); color: #0a1626; font-weight: 600; }
   .model-cb-label input { display: none; }
-  .filter-btn { padding: 3px 10px; border-radius: 4px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; white-space: nowrap; }
+  .filter-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; white-space: nowrap; font-family: inherit; transition: color 0.15s, border-color 0.15s; }
   .filter-btn:hover { border-color: var(--accent); color: var(--text); }
-  .range-group { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex-shrink: 0; }
-  .range-btn { padding: 4px 13px; background: transparent; border: none; border-right: 1px solid var(--border); color: var(--muted); font-size: 12px; cursor: pointer; transition: background 0.15s, color 0.15s; }
-  .range-btn:last-child { border-right: none; }
-  .range-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
-  .range-btn.active { background: rgba(217,119,87,0.15); color: var(--accent); font-weight: 600; }
 
-  .container { max-width: 1400px; margin: 0 auto; padding: 24px; }
+  .container { max-width: 1400px; margin: 0 auto; padding: 24px 28px; width: 100%; }
   .stats-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin-bottom: 24px; }
-  .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
-  .stat-card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
-  .stat-card .value { font-size: 22px; font-weight: 700; }
+  .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
+  .stat-card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; font-weight: 500; }
+  .stat-card .value { font-size: 26px; font-weight: 600; letter-spacing: -0.01em; font-feature-settings: "tnum"; }
   .stat-card .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
 
   .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 24px; }
-  .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; }
+  .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
   .chart-card.wide { grid-column: 1 / -1; }
-  .chart-card h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 16px; }
+  .chart-card h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 16px; }
   .chart-wrap { position: relative; height: 240px; }
   .chart-wrap.tall { height: 300px; }
   .chart-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
@@ -423,32 +502,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .chart-header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .chart-day-count { font-size: 11px; color: var(--muted); }
   .tz-group { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
-  .tz-btn { padding: 3px 10px; background: transparent; border: none; border-right: 1px solid var(--border); color: var(--muted); font-size: 11px; cursor: pointer; transition: background 0.15s, color 0.15s; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
+  .tz-btn { padding: 3px 10px; background: transparent; border: none; border-right: 1px solid var(--border); color: var(--muted); font-size: 11px; cursor: pointer; transition: background 0.15s, color 0.15s; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 600; font-family: inherit; }
   .tz-btn:last-child { border-right: none; }
-  .tz-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
-  .tz-btn.active { background: rgba(217,119,87,0.15); color: var(--accent); }
+  .tz-btn:hover { background: rgba(74,158,255,0.06); color: var(--text); }
+  .tz-btn.active { background: var(--accent-soft); color: var(--accent); }
   .peak-legend { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
   .peak-swatch { width: 10px; height: 10px; background: rgba(248,113,113,0.8); border-radius: 2px; display: inline-block; }
 
   table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; padding: 8px 12px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { text-align: left; padding: 8px 12px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); border-bottom: 1px solid var(--border); white-space: nowrap; font-weight: 600; }
   th.sortable { cursor: pointer; user-select: none; }
   th.sortable:hover { color: var(--text); }
   .sort-icon { font-size: 9px; opacity: 0.8; }
   td { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
   tr:last-child td { border-bottom: none; }
-  tr:hover td { background: rgba(255,255,255,0.02); }
-  .model-tag { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; background: rgba(79,142,247,0.15); color: var(--blue); }
-  .cost { color: var(--green); font-family: monospace; }
-  .cost-na { color: var(--muted); font-family: monospace; font-size: 11px; }
-  .num { font-family: monospace; }
+  tr:hover td { background: rgba(74,158,255,0.05); }
+  .model-tag { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; background: var(--accent-soft); color: var(--blue); }
+  .cost { color: var(--green); font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .cost-na { color: var(--muted); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11px; }
+  .num { font-family: "JetBrains Mono", ui-monospace, monospace; font-feature-settings: "tnum"; }
   .muted { color: var(--muted); }
-  .section-title { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 12px; }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 12px; }
   .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
   .section-header .section-title { margin-bottom: 0; }
-  .export-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 3px 10px; border-radius: 5px; cursor: pointer; font-size: 11px; }
+  .export-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 3px 10px; border-radius: 5px; cursor: pointer; font-size: 11px; font-family: inherit; }
   .export-btn:hover { color: var(--text); border-color: var(--accent); }
-  .table-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 24px; overflow-x: auto; }
+  .table-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 24px; overflow-x: auto; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
 
   footer { border-top: 1px solid var(--border); padding: 20px 24px; margin-top: 8px; }
   .footer-content { max-width: 1400px; margin: 0 auto; }
@@ -457,43 +536,78 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .footer-content a { color: var(--blue); text-decoration: none; }
   .footer-content a:hover { text-decoration: underline; }
 
+  /* Scroll anchors : éviter que la sticky filter-bar masque le haut */
+  [id^="section-"] { scroll-margin-top: 96px; }
+
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 1fr; }
+    .sidebar { position: relative; height: auto; max-height: none; }
+    .sidebar-nav { flex-direction: row; flex-wrap: wrap; gap: 8px; }
+    .sidebar-nav > div { flex: 1; min-width: 180px; }
+  }
   @media (max-width: 768px) { .charts-grid { grid-template-columns: 1fr; } .chart-card.wide { grid-column: 1; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>Tableau de bord Claude Code</h1>
-  <div class="meta" id="meta">Chargement…</div>
-  <button id="rescan-btn" onclick="triggerRescan()" title="Reconstruit la base en re-scannant tous les fichiers JSONL. Utile si les données semblent obsolètes ou si les coûts paraissent faux.">&#x21bb; Rescanner</button>
-</header>
+<div class="app">
+  <aside class="sidebar">
+    <div class="sidebar-brand">
+      <img src="/assets/feels-logo-light.png" alt="FEEL'S" class="brand-logo" draggable="false">
+      <div class="brand-product">
+        <span class="brand-product-name">Claude Usage</span>
+        <img src="/assets/claude-logo-favicon.png" alt="" class="brand-product-icon" draggable="false">
+      </div>
+    </div>
+    <nav class="sidebar-nav">
+      <div>
+        <div class="nav-section-title-row">
+          <span class="nav-section-title">Projets</span>
+          <input id="project-search" class="nav-search" type="search" placeholder="Filtrer…" oninput="filterProjectList(this.value)">
+        </div>
+        <div id="project-list">
+          <a class="nav-link project-link active" data-project="" onclick="setProjectFilter(this, '')">
+            <span class="project-name">Tous les projets</span>
+            <span class="project-count" id="project-count-all">0</span>
+          </a>
+        </div>
+      </div>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="meta" id="meta">Chargement…</div>
+      <button id="rescan-btn" class="icon-btn" onclick="triggerRescan()" title="Reconstruit la base en re-scannant tous les fichiers JSONL.">&#x21bb; Rescanner</button>
+    </div>
+  </aside>
 
-<div id="filter-bar">
-  <div class="filter-label">Modèles</div>
-  <div id="model-checkboxes"></div>
-  <button class="filter-btn" onclick="selectAllModels()">Tous</button>
-  <button class="filter-btn" onclick="clearAllModels()">Aucun</button>
-  <div class="filter-sep"></div>
-  <div class="filter-label">Période</div>
-  <div class="range-group">
-    <button class="range-btn" data-range="today" onclick="setRange('today')">Aujourd'hui</button>
-    <button class="range-btn" data-range="week" onclick="setRange('week')">Cette semaine</button>
-    <button class="range-btn" data-range="month" onclick="setRange('month')">Ce mois</button>
-    <button class="range-btn" data-range="prev-month" onclick="setRange('prev-month')">Mois préc.</button>
-    <button class="range-btn" data-range="7d"  onclick="setRange('7d')">7j</button>
-    <button class="range-btn" data-range="30d" onclick="setRange('30d')">30j</button>
-    <button class="range-btn" data-range="90d" onclick="setRange('90d')">90j</button>
-    <button class="range-btn" data-range="all" onclick="setRange('all')">Tout</button>
-  </div>
-</div>
+  <main class="main">
+    <div class="filter-bar">
+      <div class="filter-group">
+        <span class="filter-label">Période</span>
+        <button class="pill" data-range="today" onclick="setRange('today')">Aujourd'hui</button>
+        <button class="pill" data-range="week" onclick="setRange('week')">Cette semaine</button>
+        <button class="pill" data-range="month" onclick="setRange('month')">Ce mois</button>
+        <button class="pill" data-range="prev-month" onclick="setRange('prev-month')">Mois préc.</button>
+        <button class="pill" data-range="7d"  onclick="setRange('7d')">7j</button>
+        <button class="pill" data-range="30d" onclick="setRange('30d')">30j</button>
+        <button class="pill" data-range="90d" onclick="setRange('90d')">90j</button>
+        <button class="pill" data-range="all" onclick="setRange('all')">Tout</button>
+      </div>
+      <div class="filter-sep"></div>
+      <div class="filter-group">
+        <span class="filter-label">Modèles</span>
+        <div id="model-checkboxes"></div>
+        <button class="filter-btn" onclick="selectAllModels()">Tous</button>
+        <button class="filter-btn" onclick="clearAllModels()">Aucun</button>
+      </div>
+    </div>
 
 <div class="container">
-  <div class="stats-row" id="stats-row"></div>
+  <div class="stats-row" id="stats-row" data-section="section-overview"></div>
   <div class="charts-grid">
-    <div class="chart-card wide">
+    <div class="chart-card wide" id="section-daily">
       <h2 id="daily-chart-title">Tokens par jour</h2>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
-    <div class="chart-card wide">
+    <div class="chart-card wide" id="section-hourly">
       <div class="chart-header">
         <h2 id="hourly-chart-title">Distribution horaire moyenne</h2>
         <div class="chart-header-right">
@@ -507,16 +621,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
     </div>
-    <div class="chart-card">
+    <div class="chart-card" id="section-models">
       <h2>Par modèle</h2>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
-    <div class="chart-card">
+    <div class="chart-card" id="section-projects">
       <h2>Top projets par tokens</h2>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="section-cost-models">
     <div class="section-title">Coût par modèle</div>
     <table>
       <thead><tr>
@@ -531,7 +645,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <tbody id="model-cost-body"></tbody>
     </table>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="section-sessions">
     <div class="section-header"><div class="section-title">Sessions récentes</div><button class="export-btn" onclick="exportSessionsCSV()" title="Exporter toutes les sessions filtrées en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
@@ -548,7 +662,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <tbody id="sessions-body"></tbody>
     </table>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="section-cost-projects">
     <div class="section-header"><div class="section-title">Coût par projet</div><button class="export-btn" onclick="exportProjectsCSV()" title="Exporter tous les projets en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
@@ -562,7 +676,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <tbody id="project-cost-body"></tbody>
     </table>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="section-cost-branches">
     <div class="section-header"><div class="section-title">Coût par projet et branche</div><button class="export-btn" onclick="exportProjectBranchCSV()" title="Exporter la répartition projet+branche en CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
@@ -591,6 +705,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </p>
   </div>
 </footer>
+  </main>
+</div>
 
 <script>
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -604,6 +720,7 @@ function esc(s) {
 let rawData = null;
 let selectedModels = new Set();
 let selectedRange = '30d';
+let selectedProject = '';   // '' = tous projets
 let charts = {};
 let sessionSortCol = 'last';
 let modelSortCol = 'cost';
@@ -712,14 +829,17 @@ function fmt(n) {
 function fmtCost(c)    { return '$' + c.toFixed(4); }
 function fmtCostBig(c) { return '$' + c.toFixed(2); }
 
-// ── Chart colors ───────────────────────────────────────────────────────────
+// ── Chart colors ─ palette FEEL'S dark ────────────────────────────────────
 const TOKEN_COLORS = {
-  input:          'rgba(79,142,247,0.8)',
-  output:         'rgba(167,139,250,0.8)',
-  cache_read:     'rgba(74,222,128,0.6)',
-  cache_creation: 'rgba(251,191,36,0.6)',
+  input:          'rgba(74,158,255,0.85)',   // brand
+  output:         'rgba(167,139,250,0.8)',   // violet (différencié de input)
+  cache_read:     'rgba(52,211,153,0.65)',   // pos
+  cache_creation: 'rgba(251,191,36,0.65)',   // warn
 };
-const MODEL_COLORS = ['#d97757','#4f8ef7','#4ade80','#a78bfa','#fbbf24','#f472b6','#34d399','#60a5fa'];
+const MODEL_COLORS = ['#4a9eff','#a78bfa','#34d399','#fbbf24','#f472b6','#60a5fa','#22d3ee','#f87171'];
+const AXIS_TICK   = '#94a3b8';   // muted
+const AXIS_GRID   = '#1f3552';   // rule dark
+const CARD_BG     = '#122238';   // surface dark (pour bordures de donut)
 
 // ── Time range ─────────────────────────────────────────────────────────────
 const RANGE_LABELS = { 'today': "Aujourd'hui", 'week': 'Cette semaine', 'month': 'Ce mois', 'prev-month': 'Mois précédent', '7d': '7 derniers jours', '30d': '30 derniers jours', '90d': '90 derniers jours', 'all': 'Tout l’historique' };
@@ -773,12 +893,57 @@ function readURLRange() {
 
 function setRange(range) {
   selectedRange = range;
-  document.querySelectorAll('.range-btn').forEach(btn =>
+  document.querySelectorAll('.pill[data-range]').forEach(btn =>
     btn.classList.toggle('active', btn.dataset.range === range)
   );
   updateURL();
   applyFilter();
   scheduleAutoRefresh();
+}
+
+// ── Project filter (sidebar) ───────────────────────────────────────────────
+function fmtCompactNum(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(n);
+}
+
+function buildProjectFilter(allProjects) {
+  const list = document.getElementById('project-list');
+  const totalSessions = allProjects.reduce((a, p) => a + (p.sessions || 0), 0);
+  // Refresh "Tous" row count
+  const allEl = list.querySelector('[data-project=""]');
+  if (allEl) allEl.querySelector('.project-count').textContent = totalSessions;
+  // Rebuild project rows (preserve "Tous" first)
+  list.querySelectorAll('.project-link[data-project]:not([data-project=""])').forEach(n => n.remove());
+  for (const p of allProjects) {
+    const a = document.createElement('a');
+    a.className = 'nav-link project-link' + (p.project === selectedProject ? ' active' : '');
+    a.dataset.project = p.project;
+    a.onclick = () => setProjectFilter(a, p.project);
+    a.innerHTML = `<span class="project-name" title="${esc(p.project)}">${esc(p.project)}</span>
+                   <span class="project-count" title="${p.sessions} session(s) · ${fmtCompactNum(p.vol)} tokens">${p.sessions}</span>`;
+    list.appendChild(a);
+  }
+  // Restore "Tous" active state if no specific project selected
+  if (!selectedProject && allEl) allEl.classList.add('active');
+}
+
+function setProjectFilter(el, project) {
+  selectedProject = project || '';
+  document.querySelectorAll('#project-list .nav-link').forEach(a => a.classList.remove('active'));
+  el.classList.add('active');
+  updateURL();
+  applyFilter();
+}
+
+function filterProjectList(query) {
+  const q = (query || '').trim().toLowerCase();
+  document.querySelectorAll('#project-list .project-link[data-project]:not([data-project=""])').forEach(a => {
+    const name = (a.dataset.project || '').toLowerCase();
+    a.classList.toggle('hidden', q && !name.includes(q));
+  });
 }
 
 function setHourlyTZ(mode) {
@@ -855,8 +1020,13 @@ function updateURL() {
   const params = new URLSearchParams();
   if (selectedRange !== '30d') params.set('range', selectedRange);
   if (!isDefaultModelSelection(allModels)) params.set('models', Array.from(selectedModels).join(','));
+  if (selectedProject) params.set('project', selectedProject);
   const search = params.toString() ? '?' + params.toString() : '';
   history.replaceState(null, '', window.location.pathname + search);
+}
+
+function readURLProject() {
+  return new URLSearchParams(window.location.search).get('project') || '';
 }
 
 // ── Session sort ───────────────────────────────────────────────────────────
@@ -902,9 +1072,12 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range
+  // Filter daily rows by model + date range + project
   const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
+    selectedModels.has(r.model)
+    && (!start || r.day >= start)
+    && (!end || r.day <= end)
+    && (!selectedProject || r.project === selectedProject)
   );
 
   // Daily chart: aggregate by day
@@ -931,9 +1104,12 @@ function applyFilter() {
     m.turns          += r.turns;
   }
 
-  // Filter sessions by model + date range
+  // Filter sessions by model + date range + project
   const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && (!start || s.last_date >= start) && (!end || s.last_date <= end)
+    selectedModels.has(s.model)
+    && (!start || s.last_date >= start)
+    && (!end || s.last_date <= end)
+    && (!selectedProject || s.project === selectedProject)
   );
 
   // Add session counts into modelMap
@@ -985,9 +1161,12 @@ function applyFilter() {
     cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation), 0),
   };
 
-  // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
+  // Hourly aggregation (filtered by model + range + project, then bucketed by UTC hour)
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
+    selectedModels.has(r.model)
+    && (!start || r.day >= start)
+    && (!end || r.day <= end)
+    && (!selectedProject || r.project === selectedProject)
   );
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
@@ -1019,7 +1198,7 @@ function renderStats(t) {
     { label: 'Tokens de sortie', value: fmt(t.output),               sub: rangeLabel },
     { label: 'Lecture cache',    value: fmt(t.cache_read),           sub: 'depuis le cache prompt' },
     { label: 'Création cache',   value: fmt(t.cache_creation),       sub: 'écritures vers le cache prompt' },
-    { label: 'Coût estimé',      value: fmtCostBig(t.cost),          sub: 'Tarification API, avr. 2026', color: '#4ade80' },
+    { label: 'Coût estimé',      value: fmtCostBig(t.cost),          sub: 'Tarification API, avr. 2026', color: '#34d399' },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -1100,7 +1279,7 @@ function renderHourlyChart(agg) {
       responsive: true, maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
-        legend: { labels: { color: '#8892a4', boxWidth: 12 } },
+        legend: { labels: { color: AXIS_TICK, boxWidth: 12 } },
         tooltip: {
           callbacks: {
             title: (items) => {
@@ -1120,9 +1299,9 @@ function renderHourlyChart(agg) {
         },
       },
       scales: {
-        x: { ticks: { color: '#8892a4', maxRotation: 0, autoSkip: false, font: { size: 10 } }, grid: { color: '#2a2d3a' } },
-        y:  { position: 'left',  beginAtZero: true, ticks: { color: '#8892a4', callback: v => v.toFixed(1) },     grid: { color: '#2a2d3a' }, title: { display: true, text: 'Tours moyens / h',         color: '#8892a4', font: { size: 11 } } },
-        y1: { position: 'right', beginAtZero: true, ticks: { color: '#8892a4', callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Tokens sortie moyens / h', color: '#8892a4', font: { size: 11 } } },
+        x: { ticks: { color: AXIS_TICK, maxRotation: 0, autoSkip: false, font: { size: 10 } }, grid: { color: AXIS_GRID } },
+        y:  { position: 'left',  beginAtZero: true, ticks: { color: AXIS_TICK, callback: v => v.toFixed(1) },     grid: { color: AXIS_GRID }, title: { display: true, text: 'Tours moyens / h',         color: AXIS_TICK, font: { size: 11 } } },
+        y1: { position: 'right', beginAtZero: true, ticks: { color: AXIS_TICK, callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Tokens sortie moyens / h', color: AXIS_TICK, font: { size: 11 } } },
       }
     }
   });
@@ -1144,11 +1323,11 @@ function renderDailyChart(daily) {
     },
     options: {
       responsive: true, maintainAspectRatio: false,
-      plugins: { legend: { labels: { color: '#8892a4', boxWidth: 12 } } },
+      plugins: { legend: { labels: { color: AXIS_TICK, boxWidth: 12 } } },
       scales: {
-        x: { ticks: { color: '#8892a4', maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: '#2a2d3a' } },
-        y:  { position: 'left',  ticks: { color: '#74de80', callback: v => fmt(v) }, grid: { color: '#2a2d3a' }, title: { display: true, text: 'Cache', color: '#74de80' } },
-        y1: { position: 'right', ticks: { color: '#4f8ef7', callback: v => fmt(v) }, grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: '#4f8ef7' } },
+        x: { ticks: { color: AXIS_TICK, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: AXIS_GRID } },
+        y:  { position: 'left',  ticks: { color: '#34d399', callback: v => fmt(v) }, grid: { color: AXIS_GRID }, title: { display: true, text: 'Cache', color: '#34d399' } },
+        y1: { position: 'right', ticks: { color: '#4a9eff', callback: v => fmt(v) }, grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: '#4a9eff' } },
       }
     }
   });
@@ -1162,12 +1341,12 @@ function renderModelChart(byModel) {
     type: 'doughnut',
     data: {
       labels: byModel.map(m => m.model),
-      datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: MODEL_COLORS, borderWidth: 2, borderColor: '#1a1d27' }]
+      datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: MODEL_COLORS, borderWidth: 2, borderColor: CARD_BG }]
     },
     options: {
       responsive: true, maintainAspectRatio: false,
       plugins: {
-        legend: { position: 'bottom', labels: { color: '#8892a4', boxWidth: 12, font: { size: 11 } } },
+        legend: { position: 'bottom', labels: { color: AXIS_TICK, boxWidth: 12, font: { size: 11 } } },
         tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${fmt(ctx.raw)} tokens` } }
       }
     }
@@ -1190,10 +1369,10 @@ function renderProjectChart(byProject) {
     },
     options: {
       indexAxis: 'y', responsive: true, maintainAspectRatio: false,
-      plugins: { legend: { labels: { color: '#8892a4', boxWidth: 12 } } },
+      plugins: { legend: { labels: { color: AXIS_TICK, boxWidth: 12 } } },
       scales: {
-        x: { ticks: { color: '#8892a4', callback: v => fmt(v) }, grid: { color: '#2a2d3a' } },
-        y: { ticks: { color: '#8892a4', font: { size: 11 } }, grid: { color: '#2a2d3a' } },
+        x: { ticks: { color: AXIS_TICK, callback: v => fmt(v) }, grid: { color: AXIS_GRID } },
+        y: { ticks: { color: AXIS_TICK, font: { size: 11 } }, grid: { color: AXIS_GRID } },
       }
     }
   });
@@ -1209,7 +1388,7 @@ function renderSessionsTable(sessions) {
     if (s.name && s.name_source === 'manual') {
       nameLine = `<div style="font-weight:600">${esc(s.name)}</div>`;
     } else if (s.name) {
-      nameLine = `<div style="font-weight:500;color:#8892a4" title="Sujet déduit auto (pas de // dans le 1er prompt)">${esc(s.name)} <span style="font-size:9px;opacity:0.6">auto</span></div>`;
+      nameLine = `<div style="font-weight:500;color:#94a3b8" title="Sujet déduit auto (pas de // dans le 1er prompt)">${esc(s.name)} <span style="font-size:9px;opacity:0.6">auto</span></div>`;
     } else {
       nameLine = `<div class="muted" style="font-style:italic">sans nom</div>`;
     }
@@ -1454,7 +1633,8 @@ async function loadData() {
     if (isFirstLoad) {
       // Restore range from URL, mark active button
       selectedRange = readURLRange();
-      document.querySelectorAll('.range-btn').forEach(btn =>
+      selectedProject = readURLProject();
+      document.querySelectorAll('.pill[data-range]').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.range === selectedRange)
       );
       // Mark default TZ button active
@@ -1468,6 +1648,8 @@ async function loadData() {
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
     }
+    // Always rebuild project list (counts may change after rescan)
+    buildProjectFilter(d.all_projects || []);
 
     applyFilter();
   } catch(e) {
@@ -1508,6 +1690,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif self.path.startswith("/assets/"):
+            # Static assets servis depuis ./assets/ (relatif au dashboard.py).
+            asset_root = (Path(__file__).resolve().parent / "assets").resolve()
+            rel = self.path[len("/assets/"):].split("?", 1)[0]
+            target = (asset_root / rel).resolve()
+            # Anti-traversée : doit rester sous asset_root et exister.
+            if not str(target).startswith(str(asset_root) + os.sep) or not target.is_file():
+                self.send_response(404)
+                self.end_headers()
+                return
+            ext = target.suffix.lower()
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".svg": "image/svg+xml",
+                ".webp": "image/webp",
+                ".ico": "image/x-icon",
+            }.get(ext, "application/octet-stream")
+            body = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=3600")
             self.end_headers()
             self.wfile.write(body)
 

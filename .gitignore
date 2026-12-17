@@ -6,3 +6,6 @@ server.log
 
 # Python venv local
 .venv/
+
+# Scripts locaux de synchro vers le serveur (adresse du serveur)
+sync-*.sh
