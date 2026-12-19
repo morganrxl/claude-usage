@@ -1676,11 +1676,37 @@ scheduleAutoRefresh();
 """
 
 
+# Refuse les en-têtes Host étrangers (protection contre le DNS rebinding).
+# Pour un accès depuis le réseau (HOST=0.0.0.0), ajouter le nom voulu dans ALLOWED_HOSTS.
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _allowed_hosts():
+    extra = os.environ.get("ALLOWED_HOSTS", "")
+    return set(DEFAULT_ALLOWED_HOSTS) | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+def _host_name(header):
+    h = (header or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else ""
+    return h.rsplit(":", 1)[0] if ":" in h else h
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _reject_foreign_host(self):
+        if _host_name(self.headers.get("Host")) in _allowed_hosts():
+            return False
+        self.send_response(403)
+        self.end_headers()
+        return True
+
     def do_GET(self):
+        if self._reject_foreign_host():
+            return
         if self.path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1728,6 +1754,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if self._reject_foreign_host():
+            return
         if self.path == "/api/rescan":
             # Full rebuild: delete DB and rescan from scratch.
             # Pass DB_PATH / DEFAULT_PROJECTS_DIRS explicitly so tests that

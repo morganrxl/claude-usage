@@ -77,6 +77,10 @@ python cli.py dashboard
 # Custom host and port via environment variables
 HOST=0.0.0.0 PORT=9000 python cli.py dashboard
 
+# Requests whose Host header is not 127.0.0.1, localhost or ::1 are refused (DNS rebinding).
+# Allow extra names explicitly:
+HOST=0.0.0.0 ALLOWED_HOSTS=mymac.local python cli.py dashboard
+
 # Scan a custom projects directory
 python cli.py scan --projects-dir /path/to/transcripts
 ```
