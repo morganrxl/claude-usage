@@ -9,3 +9,8 @@ server.log
 
 # Scripts locaux de synchro vers le serveur (adresse du serveur)
 sync-*.sh
+
+# Secrets locaux (jamais dans ce dépôt public)
+.env
+.env.*
+!.env.example
